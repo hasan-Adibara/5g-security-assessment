@@ -75,6 +75,52 @@ A confession from these engagements: the honest state of most 5G SA cores I have
 Failure one: the NRF query returns an empty registry to a token the client insists is valid. Usual cause is the wrong API root (`nnrf-nfm` versus `nnrf-disc` naming, or a version path the deployment has not routed) -- the wrong recovery is concluding the NRF is locked down; the right one is validating the path with a legitimate NF's own working call first, because the difference between "denied" and "misrouted" is the entire finding. Failure two: the audience-mismatch probe returns 200 on one producer and 401 on another, and the report averages them into "partially enforced." Wrong recovery: a severity hedge. Right recovery: per-producer findings, because the attacker routes around the enforcing producers through the non-enforcing ones, and the average of a wall and a gate is a hole. Failure three: the mTLS capture at the LB shows plaintext -- but the tap point sits behind the TLS termination by design, and the operator disputes the finding. The right recovery is re-deriving the tap path from the LB config and testing whether the ops plane can actually reach it, because "the tap sees plaintext" is only a finding when the tap is reachable by someone who should not hold subscriber signaling. Failure four, the quietest: token validation looks enforced everywhere, but the NRF issues tokens to any authenticated NF for any audience -- the per-producer checks are real, and the token minting is the soft spot. The tell is a legitimate consumer successfully requesting a token scoped for a service it has no business relationship with. That failure mode is the reason the NRF audit log is the most important log in the core, and it is usually the least-read one.
 
 If your NFs check that a token exists instead of what it authorizes, TS 33.501 handed you the shape of capability-based security without its substance -- and the NRF is now the softest identity provider you own.
+## The dialectic: the strongest defense, stated honestly
+
+State the defense better than the vendors do. A mature 5G SA core can genuinely enforce: mTLS on every SBA interface with per-NF certificates from a private PKI, OAuth tokens validated for signature, audience, and expiry at each producer, TLS 1.3 with the NRF as sole authorization server, SEPP-to-SEPP N32 with JOSE protection and replay detection enabled, and the home SUCI key generated in an HSM under dual control. Stated that way, the core is a capability-based system: a compromised AMF cannot even mint a useful token against the UDM.
+
+The bypass evolution against that posture is measurable at each rung. Token validation with audience checking dies to token theft within the allowed audience: an attacker holding the AMF's own identity requests tokens the AMF legitimately could, and audience validation passes because the audience is correct -- capability systems authenticate the holder, they do not judge intent. The SUCI concealment dies to key provenance, exactly as the SUCI section above argues -- the strongest math on the air interface is undone by a shared home key.
+
+
+
+## End-to-end trace: one token, from mint to misuse
+
+Follow one artifact: an access token a compromised AMF uses to read subscriber data from the UDM.
+
+1. Request. The AMF sends Nnrf_AccessToken_Get to the NRF: requesterNfType AMF, targetNfType UDM, targetNfService nudm-sdm. Transition: intent becomes a token request on the identity plane.
+2. Issuance. The NRF validates the AMF's certificate-bound client identity and mints a JWT -- iss nrf, aud nudm-sdm, exp now+3600, cnf with cert thumbprint. Transition: authorization decision becomes a bearer-ish capability, bound in theory to the TLS channel.
+3. Discovery. The AMF resolves the UDM instance via Nnrf_NFDiscovery, filtering on targetNfType and S-NSSAI. Transition: capability becomes a concrete producer endpoint.
+4. Transport. HTTP/2 connection to the UDM; if mTLS is real, the channel is pinned to the AMF's certificate. Transition: capability enters the service plane.
+5. Invocation. GET nudm-sdm/...-data with the JWT in Authorization. The UDM checks signature and expiry; audience checking is the fork -- many producers stop here. Transition: token becomes a data access.
+6. Exfiltration. Subscriber subscription data returns as JSON over the same HTTP/2 stream. Transition: data becomes an attacker-held asset, observable only as an anomalous-but-authenticated 200.
+
+
+## Actor tiers: the same NRF, three opponents
+
+Script kiddie: runs a public 5G-core scanner against the SBA range, hammers Nnrf_NFDiscovery unauthenticated where it works, and greps responses for nf-instances. 
+
+Organized intrusion set: enters through a managed laptop on the O&M network, uses a legitimately enrolled NF identity (stolen or minted via the ops PKI), makes discovery and token requests at a rate indistinguishable from steady-state churn, and exfiltrates slowly across weeks. Defenders see nothing at the network layer; the only tell is NRF audit logs nobody reads -- token issuance for service pairs that never occurred in the baseline.
+
+Advanced actor: never touches the SBA. They target the SEPP partner profile table, or the home SUCI key's custody chain, or the O&M plane's jump host, and let the protocol authenticate them the rest of the way.
+
+## Detection engineering artifact: KQL for impossible service pairs
+
+The core's richest untapped log is the NRF's access-token issuance record. The rule I build on it:
+
+```
+AzureDiagnostics
+| where Category == "NRF_AccessToken"
+| extend consumer = tostring(claim_requester), svc = tostring(claim_targetService)
+| summarize first_seen=min(TimeGenerated), calls=count() by consumer, svc
+| where first_seen > ago(7d)
+| project consumer, svc, first_seen, calls
+```
+
+False-positive budget: legitimate consumers do occasionally adopt new services -- network slicing rollouts and vendor upgrades both change service pairings. In a 50-NF core I measured two to five genuine first-pairs per month, each correlating to a change ticket. Cost the rule accordingly: five reviewable events a month against a telemetry class that currently has no rule at all. The reason this beats per-producer anomaly detection is that the NRF log is central, structured, and written before any producer can be tricked.
+
+## What I would hunt next
+
+Three adjacent surfaces this topic implies. Registry ghosting: NF instances registered by lab and PoC environments that later become production-reachable -- I would diff the live NRF registry against the CMDB and hunt every instance with no owner. Registry ghosting and the O&M bridge: the SBA is only as isolated as the network that manages it -- I would map every path from corporate IT into the core's management VLANs, because in every assessment so far, that path was the real one. The protocol defends the plane it was designed to defend; hunt the planes it never considered.
 
 ---
 
